@@ -160,7 +160,7 @@
             "icon": "https://raw.githubusercontent.com/KingLingo/Loon-Scripts/main/icons/tools/jd-price-pro.png",
             "category": "tools",
             "path": "plugins/tools/jd-price-pro.plugin",
-            "version": "2.1.0",
+            "version": "2.2.0",
             "loonVersion": "3.2.1(734)",
             "tags": [
                 "京东",

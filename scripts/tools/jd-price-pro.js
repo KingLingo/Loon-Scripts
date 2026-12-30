@@ -17,13 +17,14 @@
 
 "use strict";
 
-const VERSION = "2.1.0";
+const VERSION = "2.2.0";
 const PANEL_BASE = "https://item.m.jd.com/_jdprice";
 
 const KEYS = {
   CFG: "jdpp:cfg",
   MMB_WEB: "jdpp:mmb_web",
   SKU_CTX: "jdpp:sku_ctx",
+  META_CACHE: "jdpp:meta_cache",
   PRICE_CACHE: "jdpp:price_cache",
   DEBOUNCE: "jdpp:debounce",
   HIST_IDX: "jdpp:hist_idx",
@@ -393,6 +394,31 @@ function getCachedBatchPrice(sku) {
   const cache = $.readJSON(KEYS.PRICE_CACHE, {});
   const hit = cache[sku];
   return hit && Date.now() - hit.at < 180000 ? hit.p : null;
+}
+
+function saveMetaCache(product) {
+  if (!product || !product.sku) return;
+  const cache = $.readJSON(KEYS.META_CACHE, {});
+  const now = Date.now();
+  for (const k of Object.keys(cache)) if (!cache[k] || now - cache[k].at > 600000) delete cache[k];
+  const prev = cache[product.sku] || {};
+  cache[product.sku] = {
+    sku: product.sku,
+    title: product.title || prev.title || "",
+    price: toPrice(product.price) || prev.price || null,
+    listPrice: toPrice(product.listPrice) || prev.listPrice || null,
+    plusPrice: toPrice(product.plusPrice) || prev.plusPrice || null,
+    image: product.image || prev.image || "",
+    source: product.source || prev.source || "京东商详",
+    at: now,
+  };
+  $.write(cache, KEYS.META_CACHE);
+}
+
+function getMetaCache(sku) {
+  const cache = $.readJSON(KEYS.META_CACHE, {});
+  const hit = cache[String(sku)];
+  return hit && Date.now() - hit.at < 600000 ? hit : null;
 }
 
 function parseJdAppDetail(bodyStr, fallbackSku) {
@@ -1423,7 +1449,187 @@ function escapeHtml(s) {
   return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
-// H5 商详页（item.m.jd.com/product/{sku}.html）原生悬浮折叠/内嵌卡片注入（同样零通知）
+// 京东 App 商详内嵌图文页 (in.m.jd.com/product/graphext/{sku}.html) 原生全功能比价看板：
+// 直接内嵌在商品详情页正中：买点评级 + 手势交互式 SVG 折线图 + 历史价表格 + 全网跨平台比价 + 精选攻略
+function renderGraphextWidget(snap) {
+  const a = snap.analysis || {};
+  const st = a.stats || {};
+  const color = gradeColor(a.grade);
+  const mc = (snap.smzdm && snap.smzdm.mallCompare) || [];
+  const deals = (snap.smzdm && snap.smzdm.deals) || [];
+  const pts = dedupeSortPoints([].concat((snap.external && snap.external.points) || []).concat(snap.localPoints || []));
+  const panelUrl = `${PANEL_BASE}/panel?sku=${snap.sku}`;
+
+  // 构建表格行（史低 / 30天 / 90天 / 180天 / 618 / 双11）
+  const cur = toPrice(snap.currentPrice);
+  const tableRows = [];
+  if (cur) tableRows.push({ name: "当前价格", date: todayStr(), price: cur, diff: snap.priceSource || "实时", cls: "cur" });
+  const pushRow = (name, obj) => {
+    if (!obj || !obj.p) return;
+    const d = cur ? Math.round((cur - obj.p) * 100) / 100 : null;
+    let diffStr = "-", cls = "";
+    if (d !== null) {
+      if (Math.abs(d) < 0.01) { diffStr = "持平"; cls = "down"; }
+      else if (d > 0) { diffStr = `↑¥${d}`; cls = "up"; }
+      else { diffStr = `↓¥${Math.abs(d)}`; cls = "down"; }
+    }
+    tableRows.push({ name, date: obj.d || "-", price: obj.p, diff: diffStr, cls });
+  };
+  pushRow("实付史低", st.allMin);
+  pushRow("30天最低", st.d30Min);
+  pushRow("90天最低", st.d90Min);
+  pushRow("180天最低", st.d180Min);
+  pushRow("618大促", st.p618);
+  pushRow("双11大促", st.p1111);
+
+  const tableHtml = tableRows
+    .map(
+      (r) =>
+        `<tr><td>${escapeHtml(r.name)}</td><td class="jdpp-dt">${escapeHtml(r.date)}</td><td class="jdpp-pr">${fmtYuan(r.price)}</td><td class="jdpp-df ${r.cls}">${escapeHtml(r.diff)}</td></tr>`
+    )
+    .join("");
+
+  const mallHtml = mc.length
+    ? `<div class="jdpp-sec-t"><span>🌐 全网跨平台同款比价（近90天）</span><span class="jdpp-mut">点击看攻略</span></div><div class="jdpp-malls">${mc
+        .slice(0, 4)
+        .map(
+          (m, idx) =>
+            `<a class="jdpp-mall ${idx === 0 ? "best" : ""}" href="${escapeHtml(m.url)}"><div class="jdpp-mn">${escapeHtml(m.mall)}${idx === 0 ? ' <span class="jdpp-tag">最低</span>' : ""}</div><div class="jdpp-mp">${fmtYuan(m.price)}</div><div class="jdpp-md">${escapeHtml(m.date)}</div></a>`
+        )
+        .join("")}</div>`
+    : "";
+
+  const dealsHtml = deals.length
+    ? `<details class="jdpp-det"><summary>🔥 展开查看 ${deals.length} 条精选值友实付攻略</summary><div class="jdpp-dlist">${deals
+        .slice(0, 4)
+        .map(
+          (d) =>
+            `<a class="jdpp-deal" href="${escapeHtml(d.url)}"><div class="jdpp-dtop"><b>${escapeHtml(d.priceText)}</b><span>${escapeHtml(d.mall)} · ${escapeHtml(d.date)}</span></div><div class="jdpp-dtt">${escapeHtml(d.title)}</div></a>`
+        )
+        .join("")}</div></details>`
+    : "";
+
+  // 序列化精简曲线点供内嵌 SVG 互动脚本使用
+  const chartDataJson = JSON.stringify(pts.map((p) => ({ d: p.d, p: p.p, n: (p.note || "").slice(0, 14) }))).replace(/<\/script/gi, "<\\/script");
+
+  return `<!-- JDPricePro v${VERSION} -->
+<style id="jdpp-style">
+#jdpp-root{box-sizing:border-box;width:100%;max-width:750px;margin:10px auto 14px;padding:12px;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",sans-serif;color:#111827;background:#ffffff;border-radius:14px;border:1px solid #eceef2;box-shadow:0 4px 16px rgba(15,23,42,.06);font-size:13px;line-height:1.45;text-align:left;}
+#jdpp-root *{box-sizing:border-box;}
+.jdpp-hd{display:flex;justify-content:space-between;align-items:center;gap:8px;padding-bottom:9px;border-bottom:1px solid #f1f3f6;}
+.jdpp-bdg{display:inline-flex;align-items:center;gap:6px;font-weight:800;font-size:15px;color:${color};}
+.jdpp-sub{font-size:11px;color:#64748b;}
+.jdpp-vd{margin:9px 0 10px;padding:8px 10px;border-radius:10px;background:#f8fafc;border-left:3px solid ${color};font-size:12.5px;color:#1e293b;font-weight:600;}
+.jdpp-ctop{display:flex;justify-content:space-between;align-items:center;margin:6px 0 4px;font-size:11.5px;color:#64748b;}
+.jdpp-ctop b{color:#111827;font-size:12.5px;}
+.jdpp-tabs{display:flex;gap:4px;}
+.jdpp-tb{border:1px solid #e2e8f0;background:#fff;color:#64748b;border-radius:6px;padding:2px 7px;font-size:11px;font-weight:600;}
+.jdpp-tb.on{background:${color};border-color:${color};color:#fff;}
+.jdpp-chart{width:100%;margin:4px 0 10px;padding:8px 6px 4px;background:#fafbfc;border:1px solid #edf0f4;border-radius:10px;touch-action:pan-y;user-select:none;}
+.jdpp-tbl{width:100%;border-collapse:separate;border-spacing:0;border-radius:10px;overflow:hidden;border:1px solid #edf0f4;font-size:12px;margin-bottom:10px;}
+.jdpp-tbl th{background:#e11d48;color:#fff;padding:7px 8px;font-weight:700;text-align:left;font-size:11.5px;}
+.jdpp-tbl td{padding:7px 8px;border-bottom:1px solid #f1f3f6;font-weight:600;color:#1e293b;}
+.jdpp-tbl tr:last-child td{border-bottom:none;}
+.jdpp-tbl .jdpp-dt{color:#64748b;font-weight:500;font-size:11.5px;}
+.jdpp-tbl .jdpp-pr{font-weight:800;color:#0f172a;}
+.jdpp-df.up{color:#e11d48;}
+.jdpp-df.down{color:#16a34a;}
+.jdpp-df.cur{color:#2563eb;font-size:11px;}
+.jdpp-sec-t{display:flex;justify-content:space-between;align-items:center;font-weight:700;font-size:12.5px;margin:8px 0 6px;color:#0f172a;}
+.jdpp-mut{font-size:11px;color:#64748b;font-weight:500;}
+.jdpp-malls{display:grid;grid-template-columns:repeat(2,1fr);gap:7px;margin-bottom:10px;}
+.jdpp-mall{display:block;text-decoration:none;color:inherit;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:7px 9px;}
+.jdpp-mall.best{background:rgba(22,163,74,.08);border-color:#16a34a;}
+.jdpp-mn{font-size:11.5px;font-weight:700;color:#334155;}
+.jdpp-tag{background:#16a34a;color:#fff;font-size:10px;padding:1px 5px;border-radius:99px;margin-left:4px;}
+.jdpp-mp{font-size:16px;font-weight:800;color:#e11d48;margin-top:2px;}
+.jdpp-mall.best .jdpp-mp{color:#16a34a;}
+.jdpp-md{font-size:10.5px;color:#64748b;}
+.jdpp-det{border:1px solid #edf0f4;border-radius:10px;padding:7px 9px;background:#fafbfc;margin-bottom:8px;}
+.jdpp-det summary{font-weight:700;font-size:12px;color:#334155;cursor:pointer;list-style:none;}
+.jdpp-dlist{margin-top:7px;}
+.jdpp-deal{display:block;text-decoration:none;color:inherit;padding:6px 0;border-top:1px solid #eef0f4;}
+.jdpp-dtop{display:flex;justify-content:space-between;font-size:12px;}
+.jdpp-dtop b{color:#e11d48;}
+.jdpp-dtop span{color:#64748b;font-size:11px;}
+.jdpp-dtt{font-size:11.5px;color:#334155;margin-top:2px;}
+.jdpp-ft{display:flex;justify-content:space-between;align-items:center;padding-top:6px;border-top:1px solid #f1f3f6;font-size:11px;color:#64748b;}
+.jdpp-ft a{color:#2563eb;text-decoration:none;font-weight:700;}
+</style>
+<div id="jdpp-root">
+  <div class="jdpp-hd">
+    <div class="jdpp-bdg">${escapeHtml(a.badge || "📊 比价")} ${cur ? fmtYuan(cur) : ""}</div>
+    <div class="jdpp-sub">JD Price Pro · ${pts.length}天实付数据</div>
+  </div>
+  <div class="jdpp-vd">${escapeHtml(a.verdict || "已完成全网同款实付历史分析")}</div>
+  ${pts.length >= 2 ? `<div class="jdpp-chart"><div class="jdpp-ctop"><span id="jdpp-tip">滑动查看每日实付价</span><div class="jdpp-tabs"><button type="button" class="jdpp-tb" data-d="30">30天</button><button type="button" class="jdpp-tb" data-d="90">90天</button><button type="button" class="jdpp-tb on" data-d="180">180天</button><button type="button" class="jdpp-tb" data-d="0">全部</button></div></div><svg id="jdpp-svg" viewBox="0 0 340 156" style="width:100%;height:auto;display:block;overflow:visible;"></svg></div>` : ""}
+  <table class="jdpp-tbl"><thead><tr><th>价格锚点</th><th>日期</th><th>价格</th><th>差价</th></tr></thead><tbody>${tableHtml}</tbody></table>
+  ${mallHtml}
+  ${dealsHtml}
+  <div class="jdpp-ft"><span>零慢买双轨引擎 · ${escapeHtml((snap.smzdm && snap.smzdm.query) || snap.sku)}</span><a href="${panelUrl}">完整控制台 / 盯盘 →</a></div>
+</div>
+<script>
+(function(){
+  var ALL=${chartDataJson};
+  var CUR=${cur || "null"};
+  var svg=document.getElementById("jdpp-svg");
+  if(!svg||!ALL||ALL.length<2)return;
+  var tip=document.getElementById("jdpp-tip");
+  var btns=document.querySelectorAll("#jdpp-root .jdpp-tb");
+  var curPts=ALL,ctx=null;
+  function fy(v){return "¥"+(Math.round(v*100)%100===0?Math.round(v):v.toFixed(2).replace(/0$/,""));}
+  function draw(days){
+    var pts=ALL;
+    if(days>0){var cut=new Date(Date.now()-days*86400000).toISOString().slice(0,10);var f=ALL.filter(function(x){return x.d>=cut;});if(f.length>=2)pts=f;}
+    curPts=pts;
+    var W=340,H=156,pL=40,pR=10,pT=14,pB=22;
+    var ps=pts.map(function(x){return x.p;});
+    if(CUR)ps.push(CUR);
+    var mn=Math.min.apply(null,ps),mx=Math.max.apply(null,ps);
+    if(mx-mn<1){mn=Math.max(0,mn-5);mx+=5;}
+    var mg=(mx-mn)*0.14,yMin=Math.max(0,mn-mg),yMax=mx+mg;
+    var xAt=function(i){return pL+(i/(pts.length-1))*(W-pL-pR);};
+    var yAt=function(p){return pT+(1-(p-yMin)/(yMax-yMin))*(H-pT-pB);};
+    var minI=0;for(var i=1;i<pts.length;i++)if(pts[i].p<pts[minI].p)minI=i;
+    var line=pts.map(function(pt,i){return xAt(i).toFixed(1)+","+yAt(pt.p).toFixed(1);}).join(" ");
+    var area="M"+xAt(0).toFixed(1)+","+(H-pB)+" L"+pts.map(function(pt,i){return xAt(i).toFixed(1)+","+yAt(pt.p).toFixed(1);}).join(" L")+" L"+xAt(pts.length-1).toFixed(1)+","+(H-pB)+" Z";
+    var g="";
+    [yMax,(yMax+yMin)/2,yMin].forEach(function(v){var y=yAt(v).toFixed(1);g+='<line x1="'+pL+'" y1="'+y+'" x2="'+(W-pR)+'" y2="'+y+'" stroke="#e5e7eb" stroke-dasharray="3,3" stroke-width="1"/><text x="'+(pL-4)+'" y="'+(+y+3)+'" text-anchor="end" font-size="9" fill="#64748b">'+Math.round(v)+'</text>';});
+    var curLine=CUR?'<line x1="'+pL+'" y1="'+yAt(CUR).toFixed(1)+'" x2="'+(W-pR)+'" y2="'+yAt(CUR).toFixed(1)+'" stroke="#e11d48" stroke-dasharray="4,3" stroke-width="1.2"/>':"";
+    svg.innerHTML='<defs><linearGradient id="jdppG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#16a34a" stop-opacity=".25"/><stop offset="100%" stop-color="#16a34a" stop-opacity="0"/></linearGradient></defs>'+g+'<path d="'+area+'" fill="url(#jdppG)"/><polyline fill="none" stroke="#16a34a" stroke-width="2" stroke-linejoin="round" points="'+line+'"/>'+curLine+'<circle cx="'+xAt(minI).toFixed(1)+'" cy="'+yAt(pts[minI].p).toFixed(1)+'" r="4" fill="#e11d48" stroke="#fff" stroke-width="1.4"/><line id="jdpp-cl" x1="0" y1="'+pT+'" x2="0" y2="'+(H-pB)+'" stroke="#2563eb" stroke-width="1.2" style="display:none"/><circle id="jdpp-cd" cx="0" cy="0" r="4.2" fill="#2563eb" stroke="#fff" stroke-width="1.4" style="display:none"/><text x="'+pL+'" y="'+(H-5)+'" font-size="9" fill="#64748b">'+pts[0].d.slice(2)+'</text><text x="'+(W-pR)+'" y="'+(H-5)+'" text-anchor="end" font-size="9" fill="#64748b">'+pts[pts.length-1].d.slice(2)+'</text>';
+    tip.innerHTML="最低 <b>"+fy(pts[minI].p)+"</b> ("+pts[minI].d.slice(2)+")";
+    ctx={W:W,pL:pL,pR:pR,xAt:xAt,yAt:yAt,pts:pts};
+  }
+  function pick(cx){
+    if(!ctx)return;
+    var r=svg.getBoundingClientRect(),rx=((cx-r.left)/r.width)*ctx.W;
+    var t=Math.max(0,Math.min(1,(rx-ctx.pL)/(ctx.W-ctx.pL-ctx.pR)));
+    var i=Math.round(t*(ctx.pts.length-1)),pt=ctx.pts[i];
+    if(!pt)return;
+    var cl=document.getElementById("jdpp-cl"),cd=document.getElementById("jdpp-cd");
+    var x=ctx.xAt(i),y=ctx.yAt(pt.p);
+    cl.setAttribute("x1",x);cl.setAttribute("x2",x);cl.style.display="";
+    cd.setAttribute("cx",x);cd.setAttribute("cy",y);cd.style.display="";
+    tip.innerHTML=pt.d.slice(2)+(pt.n?" · "+pt.n:"")+" <b>"+fy(pt.p)+"</b>";
+  }
+  btns.forEach(function(b){b.addEventListener("click",function(){btns.forEach(function(x){x.classList.remove("on");});b.classList.add("on");draw(Number(b.getAttribute("data-d")));});});
+  svg.addEventListener("pointerdown",function(e){pick(e.clientX);});
+  svg.addEventListener("touchmove",function(e){if(e.touches&&e.touches[0])pick(e.touches[0].clientX);},{passive:true});
+  draw(180);
+})();
+</script>`;
+}
+
+function injectGraphextHtml(html, snap) {
+  if (!html || typeof html !== "string") return null;
+  const widget = renderGraphextWidget(snap);
+  if (/<body[^>]*>/i.test(html)) {
+    return html.replace(/<body[^>]*>/i, (m) => m + "\n" + widget);
+  }
+  return widget + html;
+}
+
+// H5 商详页（item.m.jd.com/product/{sku}.html）原生悬浮内嵌卡片注入（零通知）
 function injectH5PriceCard(html, snap) {
   if (!html || typeof html !== "string" || !/<\/body>/i.test(html)) return null;
   const a = snap.analysis || {};
@@ -1566,23 +1772,31 @@ async function main() {
   if (h5Match) {
     product = parseJdH5Html(bodyStr, h5Match[1]) || { sku: h5Match[1], title: "", price: null, image: "", source: "京东H5" };
   } else if (graphMatch) {
-    product = { sku: graphMatch[1], title: "", price: getCachedBatchPrice(graphMatch[1]), image: "", source: "京东图文入口" };
+    const sku = graphMatch[1];
+    const meta = getMetaCache(sku);
+    product = {
+      sku,
+      title: (meta && meta.title) || "",
+      price: (meta && meta.price) || getCachedBatchPrice(sku),
+      image: (meta && meta.image) || "",
+      source: (meta && meta.source) || "京东商详图文",
+    };
   } else if (jdApiMatch) {
     const fnMatch = url.match(/[?&]functionId=([^&]+)/i);
     const fn = fnMatch ? safeDecode(fnMatch[1]) : "";
     if (!/(?:wareBusiness|lite_wareBusiness|pingou_item|pc_detailpage_wareBusiness)/i.test(fn)) return $done({});
     product = parseJdAppDetail(bodyStr, extractSkuFromText(url) || getRecentRequestSku(fn));
+    if (product && product.sku) saveMetaCache(product);
   }
 
   if (!product || !product.sku) return $done({});
 
   // 纯商详内嵌模式绝不能因防抖跳过响应体改写（重进商详/切换规格必须秒读缓存继续内嵌！）
-  const isInlinePage = Boolean(cfg.inject && (product.rawObj || h5Match));
+  const isInlinePage = Boolean(cfg.inject && (graphMatch || product.rawObj || h5Match));
   if (!isInlinePage && shouldDebounce(product.sku, cfg.debounceSec)) return $done({});
 
   logDiag("HIT", `命中商详 ${product.sku}`, `${product.source || ""} 价=${product.price || "待补"}`);
-  // 商详内嵌严格控时在 4.2s 预算内（缓存命中 < 20ms，新查通常 0.8~1.3s），绝不卡死首屏
-  const snap = await queryFullProductPrice(product, { budgetMs: isInlinePage ? 4200 : 7500 });
+  const snap = await queryFullProductPrice(product, { budgetMs: isInlinePage ? 5200 : 7500 });
 
   // 仅当用户主动开启通知时才推送（默认关闭，纯页面内嵌零打扰）
   if (cfg.notify && !shouldDebounce("notify:" + product.sku, cfg.debounceSec || 45)) {
@@ -1590,16 +1804,25 @@ async function main() {
     $.notify(n.title, n.sub, n.body, n.attach);
   }
 
-  // 1. 京东 App 原生商详页楼层内嵌
+  // 1. 京东 App 商详内嵌图文页 (in.m.jd.com/product/graphext/{sku}.html) — 完整 SVG 折线图 + 价格表 + 全网比价
+  if (cfg.inject && graphMatch) {
+    const injectedGraph = injectGraphextHtml(bodyStr, snap);
+    if (injectedGraph) {
+      logDiag("INJECT", `已内嵌京东商详图文折线图 ${product.sku}`, `${snap.analysis.badge} · ${snap.analysis.pointCount}天`);
+      return $done({ body: injectedGraph });
+    }
+  }
+
+  // 2. 京东 App 首屏商详 JSON (wareBusiness) — 同步内嵌标题下方 bpAdword 摘要
   if (cfg.inject && product.rawObj) {
     const injected = trySafeInjectFloors(product.rawObj, snap);
     if (injected) {
-      logDiag("INJECT", `已内嵌京东App商详 ${product.sku}`, `${snap.analysis.badge} · ${snap.analysis.pointCount}天`);
+      logDiag("INJECT", `已内嵌京东App商详首屏 ${product.sku}`, `${snap.analysis.badge} · ${snap.analysis.pointCount}天`);
       return $done({ body: injected });
     }
   }
 
-  // 2. 京东 H5 商详页原生卡片内嵌
+  // 3. 京东 H5 商详页原生卡片内嵌
   if (cfg.inject && h5Match) {
     const injectedHtml = injectH5PriceCard(bodyStr, snap);
     if (injectedHtml) {
@@ -1629,6 +1852,8 @@ if (typeof module !== "undefined" && module.exports) {
     extractSkuFromText,
     buildEmbeddedBoardText,
     trySafeInjectFloors,
+    renderGraphextWidget,
+    injectGraphextHtml,
     injectH5PriceCard,
     buildNotificationPayload,
     queryFullProductPrice,

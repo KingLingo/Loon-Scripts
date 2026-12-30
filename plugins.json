@@ -151,6 +151,25 @@
                 "cron"
             ],
             "updated": "2026-11-19"
+        },
+        {
+            "id": "jd-price-pro",
+            "name": "京东比价 Pro",
+            "description": "零通知、纯原生内嵌京东 App 商品详情页！彻底摆脱慢慢买 App，免登录直出 180~365 天京东实付历史曲线、全网跨平台比价（拼多多/天猫/抖音）与点击展开互动 SVG 走势图",
+            "author": "KingLin",
+            "icon": "https://raw.githubusercontent.com/KingLingo/Loon-Scripts/main/icons/tools/jd-price-pro.png",
+            "category": "tools",
+            "path": "plugins/tools/jd-price-pro.plugin",
+            "version": "2.1.0",
+            "loonVersion": "3.2.1(734)",
+            "tags": [
+                "京东",
+                "比价",
+                "商详内嵌",
+                "历史价格",
+                "跨平台"
+            ],
+            "updated": "2026-12-30"
         }
     ]
 }

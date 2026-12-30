@@ -303,9 +303,10 @@ const MUTEX_WORDS = [
   "max", "ultra", "plus", "mini", "lite", "air", "se", "青春版", "尊享版", "顶配",
   "二手", "99新", "95新", "9成新", "8成新", "官翻", "翻新", "准新", "展示机",
   "美版", "港版", "日版", "韩版", "欧版", "有锁", "合约", "租机", "租用", "租赁",
-  "保护壳", "手机壳", "保护套", "钢化膜", "贴膜", "水凝膜", "防窥膜", "数据线",
-  "充电线", "支架", "清洁笔", "挂绳", "防尘塞", "耳帽", "耳塞套", "配件", "华强北",
-  "高仿", "平替", "整箱", "双箱", "礼盒", "套装", "以旧换新", "维修", "换电池",
+  "保护壳", "手机壳", "保护套", "钢化膜", "贴膜", "水凝膜", "防窥膜", "镜头膜", "数据线",
+  "充电线", "充电头", "充电器", "支架", "清洁笔", "挂绳", "防尘塞", "耳帽", "耳塞套",
+  "配件", "华强北", "高仿", "平替", "整箱", "双箱", "礼盒", "套装", "以旧换新",
+  "维修", "换电池", "内置电池", "电池", "后盖", "屏幕总成", "卡槽", "主板",
   "1935", "迎宾", "王子", "赖茅", "步步高升", "小酒", "试饮", "体验装", "小样", "定金", "预约金",
 ];
 
@@ -502,9 +503,19 @@ async function fetchSmzdmDualEngine(title, currentPrice, deadline) {
   const jdFromHome = allAligned.filter((x) => x.mall === "京东");
   const points = dedupeSortPoints(jdAligned.concat(jdFromHome).filter((x) => x.d));
 
+  let anchorPrice = toPrice(currentPrice);
+  if (!anchorPrice && points.length) {
+    const sp = points.map((x) => x.p).sort((a, b) => a - b);
+    anchorPrice = sp[Math.floor(sp.length / 2)];
+  }
+  const cleanAll = anchorPrice
+    ? allAligned.filter((x) => x.p >= anchorPrice * 0.42 && x.p <= anchorPrice * 1.65)
+    : allAligned;
+
   const d90 = daysAgoStr(90), byMall = {};
-  for (const item of allAligned.concat(jdAligned.slice(0, 20))) {
+  for (const item of cleanAll.concat(jdAligned.slice(0, 20))) {
     if (!item.mall || (item.d && item.d < d90)) continue;
+    if (anchorPrice && (item.p < anchorPrice * 0.42 || item.p > anchorPrice * 1.65)) continue;
     const mk = normalizeMallName(item.mall);
     if (!byMall[mk] || item.p < byMall[mk].p) {
       byMall[mk] = { mall: mk, price: item.p, priceText: item.priceText, date: item.date, d: item.d, url: item.url, title: item.title, expired: item.expired };
@@ -512,7 +523,7 @@ async function fetchSmzdmDualEngine(title, currentPrice, deadline) {
   }
   const mallCompare = Object.keys(byMall).map((k) => byMall[k]).sort((a, b) => a.price - b.price).slice(0, 6);
 
-  const deals = allAligned
+  const deals = cleanAll
     .concat(jdAligned.slice(0, 10))
     .filter((v, i, arr) => arr.findIndex((x) => x.url === v.url) === i)
     .map((x) => {
